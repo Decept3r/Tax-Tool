@@ -1,0 +1,61 @@
+# Builds the Mac app on a real Mac, and tests it on both kinds of Mac. A version tag also puts it on the Releases page.
+name: Mac app
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run typecheck && npm test
+      - run: npm run dist:mac
+      - run: node_modules/.bin/electron tests/e2e/make-scans.cjs "$PWD/scans"
+      - uses: actions/upload-artifact@v4
+        with: { name: app, path: release/*.dmg, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        with: { name: scans, path: scans }
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-15, macos-15-intel] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@v4
+      - name: Install from the disk image, as a person would
+        run: |
+          hdiutil attach app/*.dmg -mountpoint /tmp/dmg -nobrowse -quiet
+          cp -R /tmp/dmg/Shoebox.app /Applications/
+          hdiutil detach /tmp/dmg -quiet
+          codesign --verify --deep --strict --verbose=2 /Applications/Shoebox.app
+          lipo -archs /Applications/Shoebox.app/Contents/MacOS/Shoebox
+          spctl -a -vv /Applications/Shoebox.app || true
+      - run: node tests/e2e/run.mjs manual scans "$PWD/out/manual" /Applications/Shoebox.app/Contents/MacOS/Shoebox
+      - run: node tests/e2e/run.mjs claude scans "$PWD/out/claude" /Applications/Shoebox.app/Contents/MacOS/Shoebox
+        if: ${{ !cancelled() }}
+      - run: node tests/e2e/run.mjs offline scans "$PWD/out/offline" /Applications/Shoebox.app/Contents/MacOS/Shoebox
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: 'pictures-${{ matrix.os }}', path: 'out/*/*.png' }
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: app }
+      - run: gh release create "$GITHUB_REF_NAME" *.dmg --repo "$GITHUB_REPOSITORY" --title "Shoebox ${GITHUB_REF_NAME#v}" --notes "For Macs with macOS 13 or later."
+        env: { GH_TOKEN: '${{ github.token }}' }
